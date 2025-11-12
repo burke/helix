@@ -408,6 +408,8 @@ impl MappableCommand {
         file_explorer_in_current_directory, "Open file explorer at current working directory",
         code_action, "Perform code action",
         buffer_picker, "Open buffer picker",
+        zone_picker, "Open zone picker",
+        zone_picker_all, "Open zone picker (all zones)",
         jumplist_picker, "Open jumplist picker",
         symbol_picker, "Open symbol picker",
         syntax_symbol_picker, "Open symbol picker from syntax information",
@@ -3389,6 +3391,219 @@ fn buffer_picker(cx: &mut Context) {
         Some((meta.id.into(), lines))
     });
     cx.push_layer(Box::new(overlaid(picker)));
+}
+
+fn zone_picker_impl(cx: &mut Context, include_all: bool) {
+    use std::process::Command;
+
+    struct ZoneMeta {
+        path: String,
+        in_checkout: bool,
+    }
+
+    struct ZonePickerData {
+        dimmed_style: Style,
+    }
+
+    // Determine the working directory for the tec command
+    let home_dir = match std::env::var("HOME") {
+        Ok(dir) => dir,
+        Err(_) => {
+            cx.editor.set_error("HOME environment variable not set");
+            return;
+        }
+    };
+
+    let tec_cwd = PathBuf::from(&home_dir)
+        .join("world")
+        .join("trees")
+        .join("root")
+        .join("src");
+
+    if !tec_cwd.exists() {
+        cx.editor.set_error(format!("Path does not exist: {}", tec_cwd.display()));
+        return;
+    }
+
+    // Run tec zone list command from ~/world/trees/root/src
+    let output = match Command::new("tec")
+        .args(["zone", "list", "-Ho", "path,in-checkout"])
+        .current_dir(&tec_cwd)
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) => {
+            cx.editor.set_error(format!("Failed to run tec command: {}", e));
+            return;
+        }
+    };
+
+    if !output.status.success() {
+        cx.editor.set_error(format!(
+            "tec command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        return;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut zones: Vec<ZoneMeta> = Vec::new();
+
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let zone_path = parts[0];
+            let in_checkout = parts[1] == "true";
+
+            // Filter to only checked-out zones if not showing all
+            if include_all || in_checkout {
+                zones.push(ZoneMeta {
+                    path: zone_path.to_string(),
+                    in_checkout,
+                });
+            }
+        }
+    }
+
+    if zones.is_empty() {
+        let msg = if include_all {
+            "No zones found"
+        } else {
+            "No checked-out zones found"
+        };
+        cx.editor.set_error(msg);
+        return;
+    }
+
+    // Sort zones alphabetically
+    zones.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let data = ZonePickerData {
+        dimmed_style: cx.editor.theme.get("comment").remove_modifier(helix_view::graphics::Modifier::ITALIC),
+    };
+
+    let columns = [PickerColumn::new("path", |meta: &ZoneMeta, data: &ZonePickerData| {
+        if meta.in_checkout {
+            Span::raw(&meta.path).into()
+        } else {
+            Span::styled(&meta.path, data.dimmed_style).into()
+        }
+    })];
+
+    let picker = Picker::new(columns, 0, zones, data, move |cx, meta, _action| {
+        use std::process::Command;
+
+        // Convert //areas/tools/dev to ~/world/trees/root/src/areas/tools/dev
+        let zone_path = meta.path.clone();
+        if !zone_path.starts_with("//") {
+            cx.editor.set_error("Invalid zone path format");
+            return;
+        }
+
+        let home_dir = match std::env::var("HOME") {
+            Ok(dir) => dir,
+            Err(_) => {
+                cx.editor.set_error("HOME environment variable not set");
+                return;
+            }
+        };
+
+        let tec_cwd = PathBuf::from(&home_dir)
+            .join("world")
+            .join("trees")
+            .join("root")
+            .join("src");
+
+        let needs_checkout = !meta.in_checkout;
+
+        // If zone is not checked out, run tec checkout add asynchronously
+        if needs_checkout {
+            cx.editor.set_status(format!("Checking out {}...", zone_path));
+
+            let zone_path_clone = zone_path.clone();
+            let tec_cwd_clone = tec_cwd.clone();
+            let home_dir_clone = home_dir.clone();
+
+            cx.jobs.callback(async move {
+                let (zone_path, output) = tokio::task::spawn_blocking(move || {
+                    let output = Command::new("tec")
+                        .args(["checkout", "add", &zone_path_clone])
+                        .current_dir(&tec_cwd_clone)
+                        .output();
+                    (zone_path_clone, output)
+                }).await.unwrap();
+
+                let callback = job::Callback::EditorCompositor(Box::new(
+                    move |editor: &mut Editor, _compositor: &mut Compositor| {
+                        match output {
+                            Ok(output) if output.status.success() => {
+                                let relative_path = &zone_path[2..];
+                                let full_path = PathBuf::from(&home_dir_clone)
+                                    .join("world")
+                                    .join("trees")
+                                    .join("root")
+                                    .join("src")
+                                    .join(relative_path);
+
+                                if !full_path.exists() {
+                                    editor.set_error(format!("Path does not exist: {}", full_path.display()));
+                                    return;
+                                }
+
+                                if let Err(e) = editor.set_cwd(&full_path) {
+                                    editor.set_error(format!("Failed to change directory: {}", e));
+                                    return;
+                                }
+
+                                editor.set_status(format!("Checked out and changed to {}", full_path.display()));
+                            }
+                            Ok(output) => {
+                                editor.set_error(format!(
+                                    "Failed to checkout zone: {}",
+                                    String::from_utf8_lossy(&output.stderr)
+                                ));
+                            }
+                            Err(e) => {
+                                editor.set_error(format!("Failed to run tec checkout add: {}", e));
+                            }
+                        }
+                    },
+                ));
+                Ok(callback)
+            });
+        } else {
+            // Zone already checked out, just change directory immediately
+            let relative_path = &zone_path[2..];
+            let full_path = PathBuf::from(&home_dir)
+                .join("world")
+                .join("trees")
+                .join("root")
+                .join("src")
+                .join(relative_path);
+
+            if !full_path.exists() {
+                cx.editor.set_error(format!("Path does not exist: {}", full_path.display()));
+                return;
+            }
+
+            if let Err(e) = cx.editor.set_cwd(&full_path) {
+                cx.editor.set_error(format!("Failed to change directory: {}", e));
+                return;
+            }
+
+            cx.editor.set_status(format!("Changed directory to {}", full_path.display()));
+        }
+    });
+
+    cx.push_layer(Box::new(overlaid(picker)));
+}
+
+fn zone_picker(cx: &mut Context) {
+    zone_picker_impl(cx, false);
+}
+
+fn zone_picker_all(cx: &mut Context) {
+    zone_picker_impl(cx, true);
 }
 
 fn jumplist_picker(cx: &mut Context) {
