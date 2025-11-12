@@ -8,6 +8,7 @@ use crate::{DocumentId, Editor, ViewId};
 pub mod completion;
 pub mod dap;
 pub mod diagnostics;
+pub mod file_watcher;
 pub mod lsp;
 pub mod word_index;
 
@@ -26,6 +27,7 @@ pub struct Handlers {
     pub word_index: word_index::Handler,
     pub pull_diagnostics: Sender<lsp::PullDiagnosticsEvent>,
     pub pull_all_documents_diagnostics: Sender<lsp::PullAllDocumentsDiagnosticsEvent>,
+    pub file_watcher: file_watcher::FileWatcherHandler,
 }
 
 impl Handlers {
