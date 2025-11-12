@@ -89,6 +89,10 @@ dashmap = "6.2"
 
 parking_lot.workspace = true
 
+# file watching for auto-reload
+notify = "7.0"
+notify-debouncer-mini = { version = "0.5", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "0.28", features = ["event-stream"] }
 
